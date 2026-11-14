@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=../home/catalog/project.schema.json
+id: securo
+question: Como vejo minhas contas, gastos, orçamentos e patrimônio num só lugar, com os dados sob meu controle?
+intent: ativo
+domain: finance
+shape: standalone
+origin: fork
+stack:
+  api: fastapi
+  front: react
+  db: postgres
+  worker: celery
+  cache: redis
+runs_on: [local-server]
+entities: [account, transaction, category, budget, recurring_transaction, goal, asset, workspace]
+features: [multiplas-contas, importacao-ofx-csv, regras-de-categorizacao, recorrencias, orcamentos, metas, patrimonio, relatorios, multiusuario, sync-bancario-pluggy, agentes-ia]
+overlaps: [financial-horizon]
+notes: |
+  Fork de securo-finance/securo: main espelha o upstream e o trabalho próprio fica na branch custom.
+  Em produção no local-server para mim e minha esposa, atrás do Cloudflare Access (AD-002 do local-server).
