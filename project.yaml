@@ -12,8 +12,8 @@ stack:
   worker: celery
   cache: redis
 runs_on: [local-server]
-entities: [account, transaction, category, budget, recurring_transaction, goal, asset, workspace]
-features: [multiplas-contas, importacao-ofx-csv, regras-de-categorizacao, recorrencias, orcamentos, metas, patrimonio, relatorios, multiusuario, sync-bancario-pluggy, agentes-ia]
+entities: [account, transaction, category, budget, recurring_transaction, goal, asset, workspace, plugin, notification, backup]
+features: [multiplas-contas, importacao-ofx-csv, regras-de-categorizacao, recorrencias, orcamentos, metas, patrimonio, relatorios, multiusuario, sync-bancario-pluggy, agentes-ia, plugins, backups-gerenciados, notificacoes-no-app, leitura-de-documentos-com-llm, previsao-de-fluxo-de-caixa, desempenho-da-carteira, historico-de-metas]
 overlaps: [financial-horizon, cashflow-planner, couple-cacashflow-planner]
 notes: |
   Fork de securo-finance/securo: main espelha o upstream e o trabalho próprio fica na branch custom.
