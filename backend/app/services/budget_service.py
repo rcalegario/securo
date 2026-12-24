@@ -25,11 +25,15 @@ from app.schemas.budget import (
 )
 from app.services.viewer_currency import viewer_currency
 from app.services._query_filters import (
+    is_money_back,
     counts_as_user_pnl,
+    counts_as_spending,
     forecast_owner_share_fractions,
     line_category_id,
     line_primary_or_amount,
+    money_back_ids,
     owner_split_offset_by_category,
+    pnl_direction,
     reporting_date_col,
     user_pnl_parts,
     with_category_lines,
@@ -39,7 +43,7 @@ from app.services.dashboard_service import (
     _get_forecast_transactions,
     _get_recurring_projections,
 )
-from app.services.fx_rate_service import convert
+from app.services.fx_rate_service import convert, has_rate
 from app.core.config import get_settings
 
 
@@ -269,15 +273,24 @@ async def update_budget(
     data: BudgetUpdate,
     user_id: Optional[uuid.UUID] = None,
 ) -> Optional[Budget]:
-    """Change a budget; a new amount is in the editor's currency (`user_id`)."""
+    """Change a budget; a new amount is in the editor's currency (`user_id`).
+
+    Without a rate between the budget's currency and the editor's, the editor
+    was shown the stored number as it is, so the new amount stays in the
+    budget's own currency.
+    """
     budget = await get_budget(session, budget_id, workspace_id)
     if not budget:
         return None
-    currency = (
-        await _primary_currency(session, user_id or budget.user_id)
-        if data.amount is not None
-        else budget.currency
-    )
+    currency = budget.currency
+    if data.amount is not None:
+        editor_currency = await _primary_currency(session, user_id or budget.user_id)
+        month = (data.effective_month or budget.month).replace(day=1)
+        if not budget.currency or await has_rate(
+            session, budget.currency, editor_currency, min(month, app_today()),
+            allow_fetch=False,
+        ):
+            currency = editor_currency
 
     if budget.is_recurring and data.effective_month:
         effective = data.effective_month.replace(day=1)
@@ -362,7 +375,8 @@ async def get_budget_vs_actual(
     report_date = reporting_date_col(accounting_mode)
 
     # Get actual spending by category for this month (exclude transfer pairs)
-    # Net spending = Debits - Credits (refunds offset expenses)
+    # Net spending = Debits - money back (#1177): a credit in an income
+    # category is income, not a refund on it
     # Use amount_primary for multi-currency support
     spending_result = await session.execute(
         with_category_lines(
@@ -371,7 +385,7 @@ async def get_budget_vs_actual(
                 func.sum(
                     case(
                         (Transaction.type == "debit", line_primary_or_amount(viewer)),
-                        (Transaction.type == "credit", -line_primary_or_amount(viewer)),
+                        (is_money_back(line_category_id()), -line_primary_or_amount(viewer)),
                         else_=0,
                     )
                 ),
@@ -388,11 +402,12 @@ async def get_budget_vs_actual(
         )
         .group_by(line_category_id())
     )
+    # Signed until the offsets are in: a category whose raw net is zero or
+    # negative (a payback booked in it) can still end up with spending once
+    # a reimbursement offset takes that credit out.
     spending_map: dict[str, Decimal] = {}
     for row in spending_result.all():
-        net = row[1] or Decimal("0")
-        if net > 0:
-            spending_map[str(row[0])] = net
+        spending_map[str(row[0])] = row[1] or Decimal("0")
 
     # Subtract non-owner shares of own splits — only the user's share counts.
     own_offset = await owner_split_offset_by_category(
@@ -405,16 +420,16 @@ async def get_budget_vs_actual(
         if cat_uuid is None:
             continue
         cat_id = str(cat_uuid)
-        if cat_id in spending_map:
-            spending_map[cat_id] -= Decimal(str(total))
-            if spending_map[cat_id] <= 0:
-                spending_map.pop(cat_id)
+        spending_map[cat_id] = spending_map.get(cat_id, Decimal("0")) - Decimal(str(total))
 
     # Layer in the user's share from group splits — concert tickets
     # paid by a friend are still the user's expense in the budget
     # picture for the matching category. FX-convert per currency to
     # match the rest of the budget (everything else is in primary).
-    from app.services._query_filters import viewer_shared_spending_by_category
+    from app.services._query_filters import (
+        resolve_viewer_category_map,
+        viewer_shared_spending_by_category,
+    )
 
     shared_by_cat = await viewer_shared_spending_by_category(
         session, user_id, month_start, month_end,
@@ -422,25 +437,37 @@ async def get_budget_vs_actual(
         primary_currency=primary_currency,
         exclude_workspace_id=workspace_id,
     )
-    for cat_uuid, total in shared_by_cat.items():
-        if cat_uuid is None:
-            continue
-        cat_id = str(cat_uuid)
-        spending_map[cat_id] = spending_map.get(cat_id, Decimal("0")) + Decimal(str(total))
+    if shared_by_cat:
+        shared_cat_map = await resolve_viewer_category_map(
+            session, shared_by_cat.keys(), workspace_id
+        )
+        for cat_uuid, total in shared_by_cat.items():
+            mapped_cat = shared_cat_map.get(cat_uuid) if cat_uuid is not None else None
+            if mapped_cat is None:
+                continue
+            cat_id = str(mapped_cat.id)
+            spending_map[cat_id] = spending_map.get(cat_id, Decimal("0")) + Decimal(str(total))
 
     projected_spending_map = dict(spending_map)
+    # Every layer is in: a category with more money back than spending has none.
+    spending_map = {cat_id: net for cat_id, net in spending_map.items() if net > 0}
 
     # Add projected recurring transactions for this month (converted to primary currency)
     projections = await _get_recurring_projections(
         session, workspace_id, month_start, month_end, accounting_mode=accounting_mode,
     )
+    money_back = await money_back_ids(session, [proj["category_id"] for proj in projections])
     for proj in projections:
-        if proj["type"] != "debit" or not proj["category_id"]:
+        if not proj["category_id"]:
+            continue
+        if proj["type"] != "debit" and proj["category_id"] not in money_back:
             continue
         cat_id = str(proj["category_id"])
         converted, _ = await convert(
             session, Decimal(str(proj["amount"])), proj["currency"], primary_currency,
         )
+        if proj["type"] != "debit":
+            converted = -converted
         projected_spending_map[cat_id] = projected_spending_map.get(cat_id, Decimal("0")) + converted
 
     forecast_transactions = await _get_forecast_transactions(
@@ -448,12 +475,15 @@ async def get_budget_vs_actual(
         range_date_col=report_date,
     )
     forecast_fractions = await forecast_owner_share_fractions(
-        session, user_id, forecast_transactions
+        session, user_id, forecast_transactions, primary_currency=primary_currency
     )
     for tx in forecast_transactions:
-        if tx.type != "debit":
-            continue
-        parts = [part for part in user_pnl_parts(tx) if part[0] is not None]
+        # A pending refund nets its category, as on the dashboard (#1177).
+        parts = [
+            (category_id, category, ratio if tx.type == "debit" else -ratio)
+            for category_id, category, ratio in user_pnl_parts(tx)
+            if category_id is not None and pnl_direction(tx.type, category) == "expense"
+        ]
         if not parts:
             continue
         amount = await viewer.convert(
@@ -477,7 +507,8 @@ async def get_budget_vs_actual(
             del projected_spending_map[cat_id]
 
     # Get previous month spending by category (exclude transfer pairs)
-    # Net spending = Debits - Credits (refunds offset expenses)
+    # Net spending = Debits - money back (#1177): a credit in an income
+    # category is income, not a refund on it
     # Use amount_primary for multi-currency support
     prev_spending_result = await session.execute(
         with_category_lines(
@@ -486,7 +517,7 @@ async def get_budget_vs_actual(
                 func.sum(
                     case(
                         (Transaction.type == "debit", line_primary_or_amount(viewer)),
-                        (Transaction.type == "credit", -line_primary_or_amount(viewer)),
+                        (is_money_back(line_category_id()), -line_primary_or_amount(viewer)),
                         else_=0,
                     )
                 ),
@@ -505,9 +536,7 @@ async def get_budget_vs_actual(
     )
     prev_spending_map: dict[str, Decimal] = {}
     for row in prev_spending_result.all():
-        net = row[1] or Decimal("0")
-        if net > 0:
-            prev_spending_map[str(row[0])] = net
+        prev_spending_map[str(row[0])] = row[1] or Decimal("0")
 
     prev_own_offset = await owner_split_offset_by_category(
         session, user_id, prev_month_start, prev_month_end,
@@ -519,10 +548,7 @@ async def get_budget_vs_actual(
         if cat_uuid is None:
             continue
         cat_id = str(cat_uuid)
-        if cat_id in prev_spending_map:
-            prev_spending_map[cat_id] -= Decimal(str(total))
-            if prev_spending_map[cat_id] <= 0:
-                prev_spending_map.pop(cat_id)
+        prev_spending_map[cat_id] = prev_spending_map.get(cat_id, Decimal("0")) - Decimal(str(total))
 
     # Same shared-share layer for the previous month so the trend
     # comparison is apples-to-apples.
@@ -532,25 +558,36 @@ async def get_budget_vs_actual(
         primary_currency=primary_currency,
         exclude_workspace_id=workspace_id,
     )
-    for cat_uuid, total in prev_shared_by_cat.items():
-        if cat_uuid is None:
-            continue
-        cat_id = str(cat_uuid)
-        prev_spending_map[cat_id] = prev_spending_map.get(cat_id, Decimal("0")) + Decimal(str(total))
+    if prev_shared_by_cat:
+        prev_shared_cat_map = await resolve_viewer_category_map(
+            session, prev_shared_by_cat.keys(), workspace_id
+        )
+        for cat_uuid, total in prev_shared_by_cat.items():
+            mapped_cat = prev_shared_cat_map.get(cat_uuid) if cat_uuid is not None else None
+            if mapped_cat is None:
+                continue
+            cat_id = str(mapped_cat.id)
+            prev_spending_map[cat_id] = prev_spending_map.get(cat_id, Decimal("0")) + Decimal(str(total))
 
     projected_prev_spending_map = dict(prev_spending_map)
+    prev_spending_map = {cat_id: net for cat_id, net in prev_spending_map.items() if net > 0}
 
     # Add projected recurring transactions for previous month (converted to primary currency)
     prev_projections = await _get_recurring_projections(
         session, workspace_id, prev_month_start, prev_month_end, accounting_mode=accounting_mode,
     )
+    money_back = await money_back_ids(session, [proj["category_id"] for proj in prev_projections])
     for proj in prev_projections:
-        if proj["type"] != "debit" or not proj["category_id"]:
+        if not proj["category_id"]:
+            continue
+        if proj["type"] != "debit" and proj["category_id"] not in money_back:
             continue
         cat_id = str(proj["category_id"])
         converted, _ = await convert(
             session, Decimal(str(proj["amount"])), proj["currency"], primary_currency,
         )
+        if proj["type"] != "debit":
+            converted = -converted
         projected_prev_spending_map[cat_id] = projected_prev_spending_map.get(cat_id, Decimal("0")) + converted
 
     prev_forecast_transactions = await _get_forecast_transactions(
@@ -558,12 +595,15 @@ async def get_budget_vs_actual(
         range_date_col=report_date,
     )
     prev_forecast_fractions = await forecast_owner_share_fractions(
-        session, user_id, prev_forecast_transactions
+        session, user_id, prev_forecast_transactions, primary_currency=primary_currency
     )
     for tx in prev_forecast_transactions:
-        if tx.type != "debit":
-            continue
-        parts = [part for part in user_pnl_parts(tx) if part[0] is not None]
+        # A pending refund nets its category, as on the dashboard (#1177).
+        parts = [
+            (category_id, category, ratio if tx.type == "debit" else -ratio)
+            for category_id, category, ratio in user_pnl_parts(tx)
+            if category_id is not None and pnl_direction(tx.type, category) == "expense"
+        ]
         if not parts:
             continue
         amount = await viewer.convert(
@@ -687,7 +727,7 @@ async def get_budget_suggestions(
 
     net_expr = case(
         (Transaction.type == "debit", line_primary_or_amount(viewer)),
-        (Transaction.type == "credit", -line_primary_or_amount(viewer)),
+        (is_money_back(line_category_id()), -line_primary_or_amount(viewer)),
         else_=0,
     )
     window_filters = (
@@ -709,9 +749,7 @@ async def get_budget_suggestions(
     )
     total_by_cat: dict[str, Decimal] = {}
     for cat_uuid, net in spending_result.all():
-        net = net or Decimal("0")
-        if net != 0:
-            total_by_cat[str(cat_uuid)] = net
+        total_by_cat[str(cat_uuid)] = net or Decimal("0")
 
     # Net per category and day in SQL, rolled up to months in Python (SQLite
     # and Postgres do not share a portable month-truncation function). The
@@ -728,10 +766,6 @@ async def get_budget_suggestions(
     for cat_uuid, d, net in daily_result.all():
         key = (str(cat_uuid), d.replace(day=1))
         monthly_net[key] = monthly_net.get(key, Decimal("0")) + (net or Decimal("0"))
-    months_with_data: dict[str, set] = {}
-    for (cat_id, month_start), net in monthly_net.items():
-        if net > 0:
-            months_with_data.setdefault(cat_id, set()).add(month_start)
 
     own_offset = await owner_split_offset_by_category(
         session,
@@ -746,27 +780,55 @@ async def get_budget_suggestions(
         if cat_uuid is None:
             continue
         cat_id = str(cat_uuid)
-        if cat_id in total_by_cat:
-            total_by_cat[cat_id] -= Decimal(str(total))
-            if total_by_cat[cat_id] <= 0:
-                total_by_cat.pop(cat_id)
+        net = total_by_cat.get(cat_id, Decimal("0")) - Decimal(str(total))
+        total_by_cat[cat_id] = net
 
-    from app.services._query_filters import viewer_shared_spending_by_category
-
-    shared_by_cat = await viewer_shared_spending_by_category(
-        session,
-        user_id,
-        window_start,
-        window_end,
-        use_effective_date=accounting_mode == "accrual",
-        primary_currency=primary_currency,
-        exclude_workspace_id=workspace_id,
+    from app.services._query_filters import (
+        _viewer_shared_filters,
+        resolve_viewer_category_map,
+        viewer_shares_in_primary,
     )
-    for cat_uuid, total in shared_by_cat.items():
-        if cat_uuid is None:
-            continue
-        cat_id = str(cat_uuid)
-        total_by_cat[cat_id] = total_by_cat.get(cat_id, Decimal("0")) + Decimal(str(total))
+
+    shared_where = (
+        *_viewer_shared_filters(
+            user_id,
+            window_start,
+            window_end,
+            use_effective_date=accounting_mode == "accrual",
+            exclude_workspace_id=workspace_id,
+        ),
+        counts_as_spending(Transaction.category_id),
+    )
+    shared_by_day_cat = await viewer_shares_in_primary(
+        session,
+        (report_date, Transaction.category_id),
+        shared_where,
+        primary_currency,
+        viewer,
+    )
+    if shared_by_day_cat:
+        shared_cat_ids = {
+            cat_uuid for (_d, cat_uuid) in shared_by_day_cat if cat_uuid is not None
+        }
+        sugg_cat_map = await resolve_viewer_category_map(
+            session, shared_cat_ids, workspace_id
+        )
+        for (d, cat_uuid), (_income, expense) in shared_by_day_cat.items():
+            if not expense:
+                continue
+            mapped_cat = sugg_cat_map.get(cat_uuid) if cat_uuid is not None else None
+            if mapped_cat is None:
+                continue
+            cat_id = str(mapped_cat.id)
+            total_by_cat[cat_id] = total_by_cat.get(cat_id, Decimal("0")) + expense
+            month_start = d.replace(day=1)
+            key = (cat_id, month_start)
+            monthly_net[key] = monthly_net.get(key, Decimal("0")) + expense
+
+    months_with_data: dict[str, set] = {}
+    for (cat_id, month_start), net in monthly_net.items():
+        if net > 0:
+            months_with_data.setdefault(cat_id, set()).add(month_start)
 
     budget_map = await _build_budget_map(session, workspace_id, target)
     divisor = Decimal(len(analyzed))

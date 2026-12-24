@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef, useContext, type ReactNode } from 'react'
-import { getAccountLabel, getAccountName, sortAccountsByAbsoluteBalance, sumAccountBalances } from '@/lib/account-utils'
+import { getAccountLabel, getAccountName, hasFxEstimate, sortAccountsByAbsoluteBalance, sumAccountBalances } from '@/lib/account-utils'
+import { goalRemainingAmount, isDebtCleared, isDebtPayoffGoal } from '@/lib/goal-debt'
 import { currentMonth, shiftMonth, monthLastDay, monthLabel, monthRange } from '@/lib/month-utils'
 import { useTranslation } from 'react-i18next'
 import { useDisplayLocale, useDateLocale } from '@/hooks/use-display-locale'
@@ -21,6 +22,7 @@ import {
 } from '@/components/ui/select'
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip'
+import { InfoTip, INFO_TIP_TAP_AREA } from '@/components/ui/info-tip'
 import { MonthPicker } from '@/components/ui/monthpicker'
 import {
   Table,
@@ -43,6 +45,7 @@ import {
 import { Check, CheckCircle2, CalendarIcon, ChevronDown, Clock, Paperclip, Plus, RotateCcw, ArrowUpDown, HelpCircle, EyeClosed, AlertCircle, LayoutDashboard } from 'lucide-react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { PageHeader } from '@/components/page-header'
+import { GettingStartedCard } from '@/components/getting-started-card'
 import { PageRefreshButton } from '@/components/page-refresh-button'
 import { BudgetSpendingProgress } from '@/components/budget-spending-progress'
 import { CategoryIcon } from '@/components/category-icon'
@@ -58,11 +61,11 @@ import { RuleDialog, type RuleDialogInitialData } from '@/components/rule-dialog
 import { usePrivacyMode } from '@/hooks/use-privacy-mode'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useAuth } from '@/contexts/auth-context'
-import { WorkspaceContext } from '@/contexts/workspace-context'
+import { WorkspaceContext, useHasModule } from '@/contexts/workspace-context'
 import { useCollectionFilter } from '@/contexts/collection-filter-context'
 import { resolveDateFnsLocale } from '@/lib/date-fns-locale'
-import type { Rule, Transaction } from '@/types'
-import { formatCompactCurrency, formatCurrency, ltrAmount } from '@/lib/format'
+import type { Rule, Transaction, TransactionApplyScope } from '@/types'
+import { formatCompactCurrency, formatCurrency, formatOutflow, formatPercent, ltrAmount } from '@/lib/format'
 import { shouldShowPendingBadge } from '@/lib/transaction-status'
 import { readCalendarDateBasis } from '@/lib/transaction-calendar'
 import { listDate } from '@/lib/list-date'
@@ -71,6 +74,7 @@ import { WidgetGrid } from '@/components/widget-grid'
 import {
   AgingWidget,
   AssistantWidget,
+  CardSubscriptionsWidget,
   CreditCardsWidget,
   InvoicesDueWidget,
   PluginWidget,
@@ -164,6 +168,8 @@ export default function DashboardPage() {
   const keptItems = dashboardLayout.items.filter((item) => !availableIds.has(item.id))
   // A widget that isn't on the dashboard doesn't load its data.
   const shows = (id: string) => dashboardLayout.ready && dashboardLayout.ids.includes(id)
+  // A module off the workspace's list answers 404, so its reads are skipped.
+  const hasModule = useHasModule()
 
   const greeting = (() => {
     const hour = new Date().getHours()
@@ -284,7 +290,10 @@ export default function DashboardPage() {
     ),
     [requestedComparisonMonths, availableComparisonMonths, selectedMonth],
   )
-  const comparisonMonths = validComparisonMonths.length > 0 ? validComparisonMonths : defaultMonths
+  // With no months in the URL the server picks the same default (the months
+  // with data among the previous 12), so the chart is asked for at once
+  // instead of after the list of months.
+  const defaultComparison = requestedComparisonMonths.length === 0
 
   useEffect(() => {
     // Only prune once the options have loaded; a failed request must not drop a shared selection.
@@ -339,15 +348,32 @@ export default function DashboardPage() {
   })
 
 
+  // The balance chart always counts rows linked by reimbursements for the
+  // user's share only. The switch to show the gross balance is not offered
+  // in the interface; it may come back later as a setting.
+  const requestedMonths = validComparisonMonths.length > 0 ? validComparisonMonths : defaultMonths
   const { data: balanceHistory, isLoading: balanceHistoryLoading } = useQuery({
-    queryKey: ['dashboard', 'balance-history', selectedMonth, activeAccountIds, comparisonMonths],
+    queryKey: [
+      'dashboard', 'balance-history', selectedMonth, activeAccountIds,
+      defaultComparison ? 'default' : requestedMonths,
+    ],
     queryFn: () => dashboard.balanceHistory(
       monthParam,
       acctIds,
-      comparisonMonths.length > 0 ? comparisonMonths.map((value) => `${value}-01`) : undefined,
+      !defaultComparison && requestedMonths.length > 0
+        ? requestedMonths.map((value) => `${value}-01`)
+        : undefined,
+      true,
     ),
-    enabled: !noAccounts && !comparisonMonthsLoading && shows('balance-flow'),
+    enabled: !noAccounts && (defaultComparison || !comparisonMonthsLoading) && shows('balance-flow'),
   })
+  // What the chart compares to. By default, the months the server used, so
+  // the line drawn always matches the data it came with (a list of months
+  // read later may already count a newer month); the local default only
+  // stands in before the chart answers.
+  const comparisonMonths = defaultComparison
+    ? balanceHistory?.comparison_months ?? requestedMonths
+    : requestedMonths
 
   const { data: currentMonthTxs, isLoading: currentTxLoading } = useQuery({
     queryKey: ['transactions', 'cumulative', selectedMonth, activeAccountIds],
@@ -379,6 +405,7 @@ export default function DashboardPage() {
     queryKey: ['groups', 'all'],
     queryFn: () => groupsApi.list(true),
     staleTime: 60_000,
+    enabled: hasModule('split_groups'),
   })
   const groupNameById = useMemo(() => {
     const map = new Map<string, string>()
@@ -395,7 +422,7 @@ export default function DashboardPage() {
   const { data: budgetComparison } = useQuery({
     queryKey: ['budgets', 'comparison', selectedMonth],
     queryFn: () => budgets.comparison(monthParam),
-    enabled: shows('spending-by-category'),
+    enabled: shows('spending-by-category') && hasModule('budgets'),
   })
 
   const { data: categoriesList } = useQuery({
@@ -416,22 +443,36 @@ export default function DashboardPage() {
   const { data: payeesList } = useQuery({
     queryKey: ['payees'],
     queryFn: payeesApi.list,
+    enabled: hasModule('payees'),
   })
 
   const { data: goalsSummary } = useQuery({
     queryKey: ['goals', 'summary'],
     queryFn: () => goalsApi.summary(3),
-    enabled: shows('goals'),
+    enabled: shows('goals') && hasModule('goals'),
   })
 
   // Not useWorkspace(): the dashboard also renders outside a workspace provider.
   const canWrite = useContext(WorkspaceContext)?.canWrite ?? false
 
   // Unlike updateMutation, this leaves the panel and dialog open.
+  // A quick pick sets one row. The toast offers the same rule the transaction
+  // dialog's "Create rule" builds, so the rows like it can follow in one step.
   const quickCategorizeMutation = useMutation({
-    mutationFn: ({ id, categoryId }: { id: string; categoryId: string }) =>
-      transactions.update(id, { category_id: categoryId }),
-    onSuccess: () => invalidateFinancialQueries(queryClient),
+    mutationFn: ({ tx, categoryId }: { tx: Transaction; categoryId: string }) =>
+      transactions.update(tx.id, { category_id: categoryId }),
+    onSuccess: (_result, { tx, categoryId }) => {
+      invalidateFinancialQueries(queryClient)
+      // Without the Rules module there is no rule to offer (the API refuses it).
+      if (!hasModule('rules')) return
+      toast.success(t('dashboard.quickCategorized'), {
+        duration: 8000,
+        action: {
+          label: t('transactions.createRule'),
+          onClick: () => handleCreateRuleFromTransaction({ ...tx, category_id: categoryId }),
+        },
+      })
+    },
     onError: (err: unknown) => toast.error(extractApiError(err, t('common.error'))),
   })
 
@@ -517,7 +558,8 @@ export default function DashboardPage() {
   })
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => transactions.delete(id),
+    mutationFn: (payload: { id: string; applyTo?: TransactionApplyScope }) =>
+      transactions.delete(payload.id, payload.applyTo ?? 'this'),
     onSuccess: () => {
       invalidateFinancialQueries(queryClient)
       closeEditDialog()
@@ -669,7 +711,7 @@ export default function DashboardPage() {
     : (summary?.cash_balance_primary ?? availableBalanceFromAccounts)
   // A foreign account without a real FX rate is summed at its native amount,
   // so the headline total is an estimate; say so instead of hiding it (#1165).
-  const availableBalanceHasFxFallback = availableBalanceAccounts.some((a) => a.fx_fallback)
+  const availableBalanceHasFxFallback = hasFxEstimate(availableBalanceAccounts)
   const sortedAvailableBalanceAccounts = useMemo(
     () => sortAccountsByAbsoluteBalance(availableBalanceAccounts, (a) => a.balance_primary ?? a.current_balance),
     [availableBalanceAccounts],
@@ -686,6 +728,9 @@ export default function DashboardPage() {
   // Savings rate & projection
   const income = Number(summary?.monthly_income_primary ?? summary?.monthly_income ?? 0)
   const expenses = Number(summary?.monthly_expenses_primary ?? summary?.monthly_expenses ?? 0)
+  const expensesText = formatOutflow(expenses, primaryCurrency, locale)
+  // Money back past the spending reads "+": the card colours it as money in.
+  const expensesMoneyBack = expensesText.replace(/^\u2066/, '').startsWith('+')
   // What the month is still expected to close at, once recurring entries that
   // have not posted yet are counted. Rendered only when it differs from the
   // realised figure, so a month with nothing pending stays quiet.
@@ -889,7 +934,7 @@ export default function DashboardPage() {
 
   const savingsRateDisplay = income === 0 && expenses > 0
     ? '---'
-    : `${savingsRate.toFixed(0)}%`
+    : mask(formatPercent(savingsRate, locale, { digits: 0 }))
 
   // Widgets that load their own data see the same month and collection.
   const widgetScope: DashboardScope = {
@@ -917,6 +962,7 @@ export default function DashboardPage() {
       (pluginWidgets ?? []).map((entry) => [entry.id, <PluginWidget key={entry.id} entry={entry} scope={widgetScope} />]),
     ),
     'recurring-revenue': <RecurringRevenueWidget scope={widgetScope} />,
+    'card-subscriptions': <CardSubscriptionsWidget />,
     'overview': (
       // A container, so the indicators below lay out by the widget's width, not the screen's.
       <div className="@container bg-card rounded-xl border border-border shadow-sm px-5 pt-5 pb-4">
@@ -1005,7 +1051,7 @@ export default function DashboardPage() {
             className="min-w-0 text-start cursor-pointer hover:opacity-70 transition-opacity"
             onClick={() => setDrillDown({
               title: t('dashboard.drillDownIncome', { month: monthLabelStr }),
-              type: 'credit',
+              type: 'income',
               from: monthStart,
               to: monthEnd,
               // The card counts only the user's share of a split; the
@@ -1037,10 +1083,13 @@ export default function DashboardPage() {
             className="relative min-w-0 text-start cursor-pointer hover:opacity-70 transition-opacity before:content-[''] before:hidden @xl:before:block before:absolute before:-start-2.5 before:top-1.5 before:bottom-1.5 before:w-px before:bg-border"
             onClick={() => setDrillDown({
               title: t('dashboard.drillDownExpenses', { month: monthLabelStr }),
-              type: 'debit',
+              // Money back lists here too and comes off the total, as on the card.
+              type: 'expense',
               from: monthStart,
               to: monthEnd,
               ownShare: true,
+              ownShareCredits: true,
+              outflowTotal: true,
             })}
           >
             <p className="text-xs font-medium text-muted-foreground mb-1 min-h-[16px] flex items-center">{t('dashboard.monthlyExpenses')}</p>
@@ -1048,12 +1097,12 @@ export default function DashboardPage() {
               <Skeleton className="h-6 w-20" />
             ) : (
               <>
-                <p className="text-xl font-bold tabular-nums text-rose-500">
-                  {mask(ltrAmount(`-${formatCurrency(expenses, primaryCurrency, locale)}`))}
+                <p className={`text-xl font-bold tabular-nums ${expensesMoneyBack ? 'text-emerald-600' : 'text-rose-500'}`}>
+                  {mask(expensesText)}
                 </p>
                 {Math.abs(projectedExpenses - expenses) >= 0.01 && (
                   <p className="text-xs text-muted-foreground tabular-nums mt-1">
-                    {t('dashboard.projectedExpenses')} {mask(formatCurrency(projectedExpenses, primaryCurrency, locale))}
+                    {t('dashboard.projectedExpenses')} {mask(formatOutflow(projectedExpenses, primaryCurrency, locale))}
                   </p>
                 )}
               </>
@@ -1064,55 +1113,57 @@ export default function DashboardPage() {
           <div className="relative min-w-0 before:content-[''] before:hidden @xl:before:block before:absolute before:-start-2.5 before:top-1.5 before:bottom-1.5 before:w-px before:bg-border">
             <p className="text-xs font-medium text-muted-foreground mb-1 min-h-[16px] flex items-center gap-1">
               {t('dashboard.netWorth')}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-muted text-muted-foreground hover:bg-primary hover:text-primary-foreground transition-colors text-[9px] font-bold leading-none"
-                  >
-                    i
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent className="w-56">
+              {/* Hover and focus show the breakdown; a click or a tap pins it, since a
+                  tooltip never opens on touch. */}
+              <InfoTip
+                className="w-56"
+                label={<>
                   <p>{t('dashboard.netWorthTooltip')}</p>
-                  <div className="mt-1.5 pt-1.5 border-t border-background/20 space-y-0.5">
+                  <div className="mt-1.5 pt-1.5 border-t border-border space-y-0.5">
                     <div className="flex justify-between gap-3">
                       <span>{t('dashboard.cashBalance')}</span>
-                      <span>{mask(formatCurrency(netWorthCashBalance, primaryCurrency, locale))}</span>
+                      <span className="whitespace-nowrap">{mask(formatCurrency(netWorthCashBalance, primaryCurrency, locale))}</span>
                     </div>
                     {Math.abs(investmentAccountsValue) >= 0.01 && (
                       <div className="flex justify-between gap-3">
                         <span>{t('dashboard.investmentAccounts')}</span>
-                        <span>{mask(formatCurrency(investmentAccountsValue, primaryCurrency, locale))}</span>
+                        <span className="whitespace-nowrap">{mask(formatCurrency(investmentAccountsValue, primaryCurrency, locale))}</span>
                       </div>
                     )}
                     {assetsValue > 0 && (
                       <div className="flex justify-between gap-3">
                         <span>{t('dashboard.assetsValue')}</span>
-                        <span>{mask(formatCurrency(assetsValue, primaryCurrency, locale))}</span>
+                        <span className="whitespace-nowrap">{mask(formatCurrency(assetsValue, primaryCurrency, locale))}</span>
                       </div>
                     )}
                     {creditCardBalance !== 0 && (
                       <div className="flex justify-between gap-3">
                         <span>{t('dashboard.creditCardBalance')}</span>
-                        <span>{mask(formatCurrency(creditCardBalance, primaryCurrency, locale))}</span>
+                        <span className="whitespace-nowrap">{mask(formatCurrency(creditCardBalance, primaryCurrency, locale))}</span>
                       </div>
                     )}
                     {loanBalance !== 0 && (
                       <div className="flex justify-between gap-3">
                         <span>{t('dashboard.loanBalance')}</span>
-                        <span>{mask(formatCurrency(loanBalance, primaryCurrency, locale))}</span>
+                        <span className="whitespace-nowrap">{mask(formatCurrency(loanBalance, primaryCurrency, locale))}</span>
                       </div>
                     )}
                     {hasProjectedBalance && (
                       <div className="flex justify-between gap-3">
                         <span>{t('dashboard.projectedBalance')}</span>
-                        <span>{mask(formatCurrency(projectedBalance, primaryCurrency, locale))}</span>
+                        <span className="whitespace-nowrap">{mask(formatCurrency(projectedBalance, primaryCurrency, locale))}</span>
                       </div>
                     )}
                   </div>
-                </TooltipContent>
-              </Tooltip>
+                </>}
+              >
+                <button
+                  type="button"
+                  className={`${INFO_TIP_TAP_AREA} inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-muted text-muted-foreground hover:bg-primary hover:text-primary-foreground transition-colors text-[9px] font-bold leading-none`}
+                >
+                  i
+                </button>
+              </InfoTip>
             </p>
             {/* Net worth stays neutral so the secondary row does not out-shout
                 the headline above it. It is the larger number here; colouring
@@ -1172,6 +1223,8 @@ export default function DashboardPage() {
               // expense from another workspace cannot be categorized from
               // here, so it would sit in the queue forever (#469).
               workspaceOnly: true,
+              // Nor does it count rows of closed accounts (#2172).
+              openAccountsOnly: true,
             })}
           >
             <div className="flex items-center gap-2.5 min-w-0">
@@ -1193,12 +1246,14 @@ export default function DashboardPage() {
               {t('dashboard.categorizeNow')} <span aria-hidden="true" className="rtl-mirror">&rarr;</span>
             </span>
           </button>
-        ) : (
+        ) : (summary?.accounts_count ?? 0) > 0 ? (
+          // With no account yet there is nothing to be caught up on: the
+          // banner would congratulate an empty workspace.
           <div className="flex items-center gap-2 bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 rounded-lg px-4 py-2.5">
             <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
             <span className="text-sm text-emerald-900 dark:text-emerald-200">{t('dashboard.allCategorized')}</span>
           </div>
-        )
+        ) : null
       )
     ),
     'spending-by-category': (
@@ -1233,9 +1288,14 @@ export default function DashboardPage() {
                       onClick={() => setDrillDown({
                         title: t('dashboard.drillDownCategory', { category: item.category_name, month: monthLabelStr }),
                         category_id: item.category_id,
-                        type: 'debit',
+                        // The category's spending less what came back to it.
+                        type: 'expense',
                         from: monthStart,
                         to: monthEnd,
+                        // The category total counts only the user's share of
+                        // a split, as the Expenses card does.
+                        ownShare: true,
+                        ownShareCredits: true,
                       })}
                     >
                       <div className="flex items-center gap-3">
@@ -1248,7 +1308,7 @@ export default function DashboardPage() {
                               {item.momPct !== null && (
                                 <span className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${item.momPct > 0 ? 'bg-rose-100 text-rose-600 dark:bg-rose-500/20 dark:text-rose-400' : item.momPct < 0 ? 'bg-emerald-100 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400' : 'bg-muted text-muted-foreground'
                                   }`}>
-                                  {item.momPct > 0 ? '\u2191' : item.momPct < 0 ? '\u2193' : '='}{Math.abs(item.momPct).toFixed(0)}%
+                                  {mask(`${item.momPct > 0 ? '\u2191' : item.momPct < 0 ? '\u2193' : '='}${formatPercent(Math.abs(item.momPct), locale, { digits: 0 })}`)}
                                 </span>
                               )}
                             </div>
@@ -1552,6 +1612,8 @@ export default function DashboardPage() {
           </div>
           <div className="divide-y divide-border">
             {goalsSummary.map((goal) => {
+              const isDebtPayoff = isDebtPayoffGoal(goal)
+              const remaining = goalRemainingAmount(goal)
               const progressColor = goal.percentage >= 100
                 ? 'bg-emerald-500'
                 : goal.percentage >= 60
@@ -1574,18 +1636,26 @@ export default function DashboardPage() {
                     <div className="flex items-center justify-between gap-2 mb-1">
                       <span className="text-sm font-medium text-foreground truncate">{goal.name}</span>
                       <span className="text-xs font-bold tabular-nums text-foreground shrink-0">
-                        {mask(formatCurrency(goal.current_amount, goal.currency, locale))} / {mask(formatCurrency(goal.target_amount, goal.currency, locale))}
+                        {isDebtPayoff
+                          ? remaining > 0
+                            ? t(Number(goal.target_amount) < 0 ? 'goals.remainingToTarget' : 'goals.remainingDebt', {
+                                amount: mask(formatCurrency(remaining, goal.currency, locale)),
+                              })
+                            : isDebtCleared(goal)
+                              ? t('goals.debtPaidOff')
+                              : t('goals.debtTargetReached')
+                          : `${mask(formatCurrency(goal.current_amount, goal.currency, locale))} / ${mask(formatCurrency(goal.target_amount, goal.currency, locale))}`}
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
                       <div className="flex-1 h-1.5 bg-muted/60 rounded-full overflow-hidden">
                         <div
                           className={`h-full rounded-full transition-all ${progressColor}`}
-                          style={{ width: `${Math.min(goal.percentage, 100)}%` }}
+                          style={{ width: `${Math.min(Math.max(goal.percentage, 0), 100)}%` }}
                         />
                       </div>
                       <span className="text-[11px] font-bold tabular-nums text-muted-foreground shrink-0">
-                        {goal.percentage.toFixed(0)}%
+                        {mask(formatPercent(goal.percentage, locale, { digits: 0 }))}
                       </span>
                     </div>
                     <div className="flex items-center gap-3 mt-1 text-[11px] text-muted-foreground">
@@ -2018,6 +2088,8 @@ export default function DashboardPage() {
         }
       />
 
+      {!editing && <GettingStartedCard />}
+
       {editing && (
         <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card px-4 py-3 shadow-sm">
           <p className="text-sm text-muted-foreground">{t('library.editingDashboard')}</p>
@@ -2081,8 +2153,9 @@ export default function DashboardPage() {
           categories: categoriesList ?? [],
           groups: categoryGroupsList ?? [],
           onCategorize: (tx, categoryId) =>
-            quickCategorizeMutation.mutateAsync({ id: tx.id, categoryId }),
+            quickCategorizeMutation.mutateAsync({ tx, categoryId }),
         } : undefined}
+        accounts={accountsList}
       />
 
       <TransactionDialog
@@ -2092,21 +2165,11 @@ export default function DashboardPage() {
         hasNext={!!editingTx && !!nextInQueue(editingTx.id)}
         categories={categoriesList ?? []}
         categoryGroups={categoryGroupsList ?? []}
-        accounts={(accountsList ?? []).map((a) => ({
-          id: a.id,
-          name: getAccountName(a),
-          display_name: a.display_name,
-          type: a.type,
-          currency: a.currency,
-          secured_asset_id: a.secured_asset_id,
-          loan_kind: a.loan_kind,
-        }))}
+        accounts={accountsList ?? []}
         onSave={(data, _recurring, _installment, _files, action) => {
           if (editingTx) updateMutation.mutate({ id: editingTx.id, ...data, action })
         }}
-        onDelete={() => {
-          if (editingTx) deleteMutation.mutate(editingTx.id)
-        }}
+        onDelete={editingTx ? (applyTo) => deleteMutation.mutate({ id: editingTx.id, applyTo }) : undefined}
         onUnlinkTransfer={(pairId) => unlinkTransferMutation.mutate(pairId)}
         onCreateRule={(tx) => {
           closeEditDialog()
