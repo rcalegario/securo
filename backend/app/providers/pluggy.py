@@ -7,14 +7,15 @@ import logging
 import re
 import time
 import unicodedata
-from datetime import date
+from datetime import date, datetime
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Literal, NamedTuple, Optional
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.providers.base import (
     ACCOUNT_READ_KEY,
     AccountData,
@@ -63,6 +64,49 @@ _PLUGGY_REFRESH_USER_ACTION_CODES = {
 }
 
 PLUGGY_API_BASE = "https://api.pluggy.ai"
+
+# Products in an item's ``statusDetail`` whose staleness leaves rows out of
+# the sync: transactions for every account, card data for credit cards.
+_PARTIAL_PRODUCTS = ("transactions", "creditCards")
+
+# Products an item has to have updated for its read to count as a full one:
+# the holdings and the accounts their money goes to.
+_FULL_READ_PRODUCTS = ("accounts", "transactions", "investments")
+
+
+class PartialProducts(NamedTuple):
+    """What an item that finished with only part of its data left out
+    (issue #2481): the products Pluggy did not update and the warning codes
+    it gave for them. Codes only, never Pluggy's messages."""
+
+    products: frozenset[str]
+    warning_codes: tuple[str, ...]
+
+
+def _partial_products(item: object) -> Optional[PartialProducts]:
+    """The products an Open Finance item did not update, or None when it
+    updated them all. Pluggy marks such an item UPDATED with executionStatus
+    PARTIAL_SUCCESS, and ``statusDetail.<product>.isUpdated`` false for each
+    product left behind (warning 004: the monthly Open Finance limit)."""
+    if not isinstance(item, dict):
+        return None
+    detail = item.get("statusDetail")
+    if not isinstance(detail, dict):
+        return None
+    products: set[str] = set()
+    codes: list[str] = []
+    for product in _PARTIAL_PRODUCTS:
+        status = detail.get(product)
+        if not isinstance(status, dict) or status.get("isUpdated") is not False:
+            continue
+        products.add(product)
+        for warning in status.get("warnings") or []:
+            code = warning.get("code") if isinstance(warning, dict) else None
+            if isinstance(code, str) and code.strip() and code.strip() not in codes:
+                codes.append(code.strip()[:32])
+    if not products:
+        return None
+    return PartialProducts(frozenset(products), tuple(codes))
 
 
 def _compe_from_transfer_number(transfer_number) -> Optional[str]:
@@ -311,6 +355,27 @@ def _date_or_none(value) -> Optional[date]:
         return date.fromisoformat(str(value)[:10])
     except ValueError:
         return None
+
+
+_BRAZIL = ZoneInfo("America/Sao_Paulo")
+
+
+def transaction_day(value: str) -> date:
+    """The day a transaction happened in Brazil, from Pluggy's UTC timestamp.
+
+    A purchase at 22:00 in Brasília arrives as 01:00Z of the next day (#2717).
+    Midnight UTC stands for a day without a time, so it stays that day.
+    """
+    day = date.fromisoformat(value[:10])
+    if len(value) <= 10:
+        return day
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return day
+    if moment.tzinfo is None or moment.time().replace(microsecond=0) == datetime.min.time():
+        return day
+    return moment.astimezone(_BRAZIL).date()
 
 
 # Fields from Pluggy /investments we promote to HoldingData top-level.
@@ -582,6 +647,8 @@ def _build_holding_data(inv: dict) -> HoldingData:
         maturity_date=_date_or_none(inv.get("dueDate")),
         value_date=_date_or_none(inv.get("date")),
         is_withdrawn=is_withdrawn,
+        # Pluggy also reports it for investments it could not read.
+        withdrawal_needs_proof=is_withdrawn,
         metadata=metadata or None,
     )
 
@@ -1341,6 +1408,16 @@ class PluggyProvider(BankProvider):
     3. Widget returns an Item ID which is used as the connection identifier
     """
 
+    def __init__(self, settings: Settings | None = None):
+        super().__init__(settings)
+        # What the last item read left out (issue #2481), set by get_accounts
+        # and the callback: the sync reads both after its account fetch.
+        self.partial_products: Optional[PartialProducts] = None
+        self.incomplete_account_ids: set[str] = set()
+        # The item could not be read on the last account fetch, so whether
+        # Pluggy updated every product is unknown, not known complete.
+        self.item_status_unknown = False
+
     # Workspaces can use different Pluggy clients, so keys are cached per client.
     _api_keys: dict[tuple[str, str], tuple[str, float]] = {}
 
@@ -1439,6 +1516,27 @@ class PluggyProvider(BankProvider):
         item = resp.json()
         return item if isinstance(item, dict) else {}
 
+    async def last_full_read(self, credentials: dict) -> Optional[date]:
+        """The day in Brazil of the item's last sync, when it updated everything.
+
+        Pluggy sends ``statusDetail`` only for a partial success or a product
+        with warnings, so an UPDATED item without it was read in full.
+        """
+        item = await self.get_item(credentials["item_id"])
+        if item is None or _upper_text(item.get("status")) != "UPDATED":
+            return None
+        status_detail = item.get("statusDetail")
+        detail = status_detail if isinstance(status_detail, dict) else {}
+        for product in _FULL_READ_PRODUCTS:
+            state = detail.get(product)
+            if isinstance(state, dict) and state.get("isUpdated") is False:
+                return None
+        try:
+            moment = datetime.fromisoformat(str(item.get("lastUpdatedAt")))
+        except ValueError:
+            return None
+        return moment.astimezone(_BRAZIL).date() if moment.tzinfo else None
+
     async def handle_oauth_callback(self, code: str) -> ConnectionData:
         """Handle widget callback. The 'code' parameter is the Pluggy Item ID."""
         item_id = code
@@ -1479,6 +1577,7 @@ class PluggyProvider(BankProvider):
                 )
             )
         await _annotate_institutions(raw_accounts, account_list)
+        self._note_partial(item_data, account_list)
 
         creds: dict = {"item_id": item_id}
         usable_connector_id = _usable_connector_id(connector_id)
@@ -1525,18 +1624,28 @@ class PluggyProvider(BankProvider):
             else None
         )
 
+        item: dict = {}
+        self.item_status_unknown = False
         async with httpx.AsyncClient(timeout=30.0) as client:
+            # The item says whether Pluggy updated every product (issue
+            # #2481); it also carries the connector for legacy connections.
+            try:
+                item_resp = await client.get(
+                    f"{PLUGGY_API_BASE}/items/{item_id}",
+                    headers=headers,
+                )
+                item_resp.raise_for_status()
+                body = item_resp.json()
+                item = body if isinstance(body, dict) else {}
+            except Exception:
+                logger.debug("Could not read Pluggy item %s", item_id)
+                self.item_status_unknown = True
             if connector_id is None:
                 # Legacy connections or callbacks that returned only a
                 # connector name lack a usable connector_id; retry lookup so
                 # fingerprints upgrade to the stable connector-id scope.
                 try:
-                    item_resp = await client.get(
-                        f"{PLUGGY_API_BASE}/items/{item_id}",
-                        headers=headers,
-                    )
-                    item_resp.raise_for_status()
-                    connector = (item_resp.json() or {}).get("connector") or {}
+                    connector = item.get("connector") or {}
                     resolved_cid = _usable_connector_id(connector.get("id"))
                     if resolved_cid is not None:
                         connector_id = resolved_cid
@@ -1569,7 +1678,23 @@ class PluggyProvider(BankProvider):
                 )
             )
         await _annotate_institutions(data.get("results", []), accounts)
+        self._note_partial(item, accounts)
         return accounts
+
+    def _note_partial(self, item: object, accounts: list[AccountData]) -> None:
+        """Note what Pluggy left out of this item (issue #2481). An account
+        whose product it did not update came back short, so the sync keeps
+        its window open for it and the history arrives once Pluggy has it."""
+        self.partial_products = _partial_products(item)
+        self.incomplete_account_ids = set()
+        partial = self.partial_products
+        if partial is None:
+            return
+        for account in accounts:
+            if "transactions" in partial.products or (
+                "creditCards" in partial.products and account.type == "credit_card"
+            ):
+                self.incomplete_account_ids.add(account.external_id)
 
     async def get_transactions(
         self, credentials: dict, account_external_id: str,
@@ -1997,7 +2122,8 @@ class PluggyProvider(BankProvider):
         txn_type = _direction(txn, account_type)
         legacy_type = _direction(txn, None)
 
-        txn_date = date.fromisoformat(txn["date"][:10])
+        utc_date = date.fromisoformat(txn["date"][:10])
+        txn_date = transaction_day(txn["date"])
 
         # Pending vs booked status
         status = "pending" if txn.get("status") == "PENDING" else "posted"
@@ -2042,7 +2168,8 @@ class PluggyProvider(BankProvider):
             and inst_purchase_date is not None
             and txn.get("date") == inst_purchase_date_raw
         ):
-            txn_date = _add_months(inst_purchase_date, inst_number - 1)
+            utc_date = _add_months(utc_date, inst_number - 1)
+            txn_date = _add_months(txn_date, inst_number - 1)
         inst_total_amount_dec = (
             Decimal(str(abs(inst_total_amount)))
             if inst_total_amount is not None
@@ -2085,6 +2212,7 @@ class PluggyProvider(BankProvider):
                 if legacy_type != txn_type and not txn.get(ACCOUNT_READ_KEY)
                 else None
             ),
+            previous_date=utc_date if utc_date != txn_date else None,
             raw_data=txn,
             installment_number=inst_number if isinstance(inst_number, int) else None,
             total_installments=inst_total if isinstance(inst_total, int) else None,

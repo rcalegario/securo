@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Plus, Repeat } from 'lucide-react'
 import { toast } from 'sonner'
@@ -11,7 +11,6 @@ import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
   Dialog,
-  DialogContent,
   DialogDescription,
   DialogFooter,
   DialogHeader,
@@ -24,19 +23,22 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { FormDialogBody, FormDialogContent, FormField } from '@/components/form-dialog'
 import { PageHeader } from '@/components/page-header'
 import { SectionCard, Segmented, TH } from '@/components/invoice-ui'
 import { InvoiceLineEditor } from '@/components/invoice-line-editor'
 import { EndConditionFields, ScheduleBadge } from '@/components/invoice-schedule-ui'
+import { ClientField } from '@/components/client-field'
 import { CurrencySelect } from '@/components/currency-select'
 import { cn } from '@/lib/utils'
 import { formatCurrency } from '@/lib/format'
 import { useDisplayLocale, useDateLocale } from '@/hooks/use-display-locale'
+import { useMediaQuery } from '@/hooks/use-media-query'
 import { useAmountNotation } from '@/hooks/use-amount-reader'
 import { usePrivacyMode } from '@/hooks/use-privacy-mode'
 import { useAuth } from '@/contexts/auth-context'
 import { useWorkspace } from '@/contexts/workspace-context'
-import { invoiceSchedules as schedulesApi, invoices as invoicesApi, payees as payeesApi } from '@/lib/api'
+import { invoiceSchedules as schedulesApi, invoices as invoicesApi } from '@/lib/api'
 import { invoiceErrorKey, linesPayload, linesTotal } from '@/lib/invoice-utils'
 import { FREQUENCIES, endPayload, localToday, monthlyEquivalent } from '@/lib/invoice-schedule-utils'
 import type {
@@ -60,6 +62,7 @@ type Filter = 'all' | InvoiceScheduleStatus
 
 export default function InvoiceSchedulesPage() {
   const { t } = useTranslation()
+  const compact = useMediaQuery('(width < 40rem)')
   const navigate = useNavigate()
   const locale = useDisplayLocale()
   const dateLocale = useDateLocale()
@@ -210,6 +213,35 @@ export default function InvoiceSchedulesPage() {
               </Button>
             )}
           </div>
+        ) : compact ? (
+          <ul className="divide-y divide-border">
+            {list.map((schedule) => (
+              <li key={schedule.id}>
+                <Link
+                  to={`/invoices/schedules/${schedule.id}`}
+                  data-testid="schedule-row"
+                  className="block space-y-2 px-4 py-3 transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <div className="min-w-0 [overflow-wrap:anywhere]">
+                    <p className="text-sm font-medium text-foreground">{schedule.name}</p>
+                    <p className="text-xs text-muted-foreground">{schedule.payee?.name ?? t('invoices.noClient')}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {schedule.status === 'active' && (
+                      <div className="min-w-0 text-sm font-semibold tabular-nums [overflow-wrap:anywhere]">
+                        {money(schedule.monthly_amount, schedule.currency)}
+                        {' '}
+                        <span className="text-xs font-normal text-muted-foreground">
+                          {t('invoices.schedules.column.monthly')}
+                        </span>
+                      </div>
+                    )}
+                    <ScheduleBadge schedule={schedule} />
+                  </div>
+                </Link>
+              </li>
+            ))}
+          </ul>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full">
@@ -326,11 +358,6 @@ function CreateScheduleDialog({
     queryFn: invoicesApi.settings,
     enabled: open,
   })
-  const { data: clients = [] } = useQuery({
-    queryKey: ['payees', 'for-invoice'],
-    queryFn: () => payeesApi.list({}),
-    enabled: open,
-  })
 
   const [name, setName] = useState('')
   const [payeeId, setPayeeId] = useState('')
@@ -390,7 +417,7 @@ function CreateScheduleDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex flex-col max-h-[calc(100dvh-2rem)] overflow-hidden sm:max-w-3xl">
+      <FormDialogContent steady className="sm:max-w-3xl">
         <DialogHeader className="shrink-0">
           <DialogTitle>{t('invoices.schedules.new')}</DialogTitle>
           <DialogDescription>{t('invoices.schedules.newDescription')}</DialogDescription>
@@ -398,42 +425,32 @@ function CreateScheduleDialog({
 
         {/* The body scrolls and the footer stays: on a phone the fields
             are taller than the screen, and Create has to stay reachable. */}
-        <div className="min-h-0 flex-1 overflow-y-auto -mx-1 px-1 space-y-4" data-testid="schedule-dialog-body">
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="schedule-name">{t('invoices.schedules.field.name')}</Label>
-              <Input
-                id="schedule-name"
-                data-testid="schedule-name-input"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder={t('invoices.schedules.field.namePlaceholder')}
-              />
-            </div>
-            {/* min-w-0 and w-full keep a long placeholder or client name
-                inside its column on a phone instead of past the dialog edge. */}
-            <div className="min-w-0 space-y-1.5">
-              <Label>{t('invoices.field.client')}</Label>
-              <Select value={payeeId} onValueChange={setPayeeId}>
-                <SelectTrigger className="w-full min-w-0" data-testid="schedule-client-select">
-                  <SelectValue placeholder={t('invoices.field.clientPlaceholder')} />
-                </SelectTrigger>
-                <SelectContent>
-                  {clients.map((client) => (
-                    <SelectItem key={client.id} value={client.id}>
-                      {client.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
+        <FormDialogBody data-testid="schedule-dialog-body">
+          <ClientField
+            id="schedule-client"
+            label={t('invoices.field.client')}
+            testId="schedule-client-select"
+            value={payeeId}
+            onChange={setPayeeId}
+            documentType={null}
+            placeholder={t('invoices.field.clientPlaceholder')}
+          />
+          <FormField id="schedule-name" label={t('invoices.schedules.field.name')}>
+            <Input
+              id="schedule-name"
+              data-testid="schedule-name-input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={t('invoices.schedules.field.namePlaceholder')}
+            />
+          </FormField>
 
+          {/* A label that takes two lines leaves its field level with the others. */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="min-w-0 space-y-1.5">
-              <Label>{t('invoices.schedules.field.frequency')}</Label>
+            <div className="flex min-w-0 flex-col justify-between gap-1.5">
+              <Label htmlFor="schedule-frequency">{t('invoices.schedules.field.frequency')}</Label>
               <Select value={frequency} onValueChange={(v) => setFrequency(v as InvoiceScheduleFrequency)}>
-                <SelectTrigger className="w-full min-w-0" data-testid="schedule-frequency-select">
+                <SelectTrigger id="schedule-frequency" className="w-full min-w-0" data-testid="schedule-frequency-select">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -445,7 +462,7 @@ function CreateScheduleDialog({
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            <div className="flex min-w-0 flex-col justify-between gap-1.5">
               <Label htmlFor="schedule-start">{t('invoices.schedules.field.startDate')}</Label>
               <Input
                 id="schedule-start"
@@ -455,7 +472,7 @@ function CreateScheduleDialog({
                 onChange={(e) => setStartDate(e.target.value)}
               />
             </div>
-            <div className="space-y-1.5">
+            <div className="flex min-w-0 flex-col justify-between gap-1.5">
               <Label htmlFor="schedule-terms">{t('invoices.schedules.field.paymentTerms')}</Label>
               <Input
                 id="schedule-terms"
@@ -467,7 +484,7 @@ function CreateScheduleDialog({
                 placeholder={String(settings?.default_payment_terms_days ?? 30)}
               />
             </div>
-            <div className="space-y-1.5">
+            <div className="flex min-w-0 flex-col justify-between gap-1.5">
               <Label htmlFor="schedule-currency">{t('invoices.schedules.field.currency')}</Label>
               <CurrencySelect id="schedule-currency" value={currencyCode} onChange={setCurrencyCode} compact />
             </div>
@@ -512,7 +529,7 @@ function CreateScheduleDialog({
               onChange={(e) => setNotes(e.target.value)}
             />
           </div>
-        </div>
+        </FormDialogBody>
 
         <DialogFooter className="shrink-0 gap-2">
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
@@ -526,7 +543,7 @@ function CreateScheduleDialog({
             {t('common.create')}
           </Button>
         </DialogFooter>
-      </DialogContent>
+      </FormDialogContent>
     </Dialog>
   )
 }

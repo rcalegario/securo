@@ -27,6 +27,8 @@ interface DatePickerInputProps {
   labelledBy?: string
   /** The first day that can be picked, as `yyyy-MM-dd`. */
   minDate?: string
+  /** The last day that can be picked, as `yyyy-MM-dd`. */
+  maxDate?: string
 }
 
 function DatePickerInput({
@@ -40,6 +42,7 @@ function DatePickerInput({
   id,
   labelledBy,
   minDate,
+  maxDate,
 }: DatePickerInputProps) {
   const valueId = useId()
   const { t, i18n } = useTranslation()
@@ -67,7 +70,7 @@ function DatePickerInput({
             className,
           )}
         >
-          <CalendarIcon className="size-3.5 text-muted-foreground shrink-0" />
+          <CalendarIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
           <span id={valueId}>{displayText}</span>
         </button>
       </PopoverTrigger>
@@ -78,6 +81,7 @@ function DatePickerInput({
           selected={selectedDate}
           defaultMonth={selectedDate ?? firstDate ?? new Date()}
           minDate={firstDate}
+          maxDate={maxDate ? new Date(maxDate + 'T00:00:00') : undefined}
           onSelect={(date) => {
             if (!date) return
             onChange(format(date, 'yyyy-MM-dd'))
